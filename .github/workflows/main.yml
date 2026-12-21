@@ -1,0 +1,518 @@
+name: Build Desktop OS Launcher (Android APK — Zero Gradle)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/Bootstrap.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: "OmniOS"
+  APP_ID: "dev.omnios.launcher"
+  APP_SLUG: "omnios"
+  APP_VERSION: "1.0.0"
+  APP_VERSION_CODE: "1"
+  APP_MAINTAINER: "OmniOS"
+
+jobs:
+  build-android-os:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Package & Sign Desktop OS Launcher APK (No Gradle — ~10s)
+        run: |
+          BT=$(ls -d ${ANDROID_HOME}/build-tools/* | sort -V | tail -n 1)
+          AJ=$(ls -d ${ANDROID_HOME}/platforms/android-* | sort -V | tail -n 1)/android.jar
+          PKG_DIR="apk_work/src/$(echo "$APP_ID" | tr '.' '/')"
+
+          mkdir -p "$PKG_DIR" apk_work/obj apk_work/dex apk_work/lib/arm64-v8a apk_work/assets
+
+          # Bundle proot binary if present in repo
+          if [ -f "linux/proot" ]; then
+            cp linux/proot apk_work/lib/arm64-v8a/libproot.so
+          fi
+
+          # Bundle Alpine rootfs if present in repo
+          if [ -f "linux/alpine-rootfs.tar.gz" ]; then
+            cp linux/alpine-rootfs.tar.gz apk_work/assets/alpine-rootfs.tar.gz
+          fi
+
+          # 1. AndroidManifest.xml (Home Launcher + extractNativeLibs for proot)
+          cat <<EOF > apk_work/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="${APP_ID}"
+              android:versionCode="${APP_VERSION_CODE}"
+              android:versionName="${APP_VERSION}">
+              <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <application
+                  android:label="${APP_NAME}"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+                  android:extractNativeLibs="true"
+                  android:usesCleartextTraffic="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                          <category android:name="android.intent.category.HOME" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          # 2. MainActivity.java (WebView Shell + Hardened Android/Linux Bridge)
+          cat <<EOF > "$PKG_DIR/MainActivity.java"
+          package ${APP_ID};
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.os.BatteryManager;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.BufferedReader;
+          import java.io.File;
+          import java.io.InputStreamReader;
+          import java.util.Collections;
+          import java.util.Comparator;
+          import java.util.List;
+          import java.util.concurrent.TimeUnit;
+
+          public class MainActivity extends Activity {
+              private WebView wv;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  wv = new WebView(this);
+                  WebSettings s = wv.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setAllowFileAccess(true);
+                  wv.setWebViewClient(new WebViewClient());
+                  wv.addJavascriptInterface(new OSBridge(), "OS");
+                  wv.loadUrl("file:///android_asset/index.html");
+                  setContentView(wv);
+              }
+
+              @Override
+              public void onBackPressed() {
+                  // Intentionally empty for Home Launcher behavior
+              }
+
+              public class OSBridge {
+                  @JavascriptInterface
+                  public String getAppName() {
+                      return "${APP_NAME}";
+                  }
+
+                  @JavascriptInterface
+                  public void openSettings() {
+                      try {
+                          Intent i = new Intent(Settings.ACTION_SETTINGS);
+                          i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          startActivity(i);
+                      } catch (Exception ignored) {}
+                  }
+
+                  @JavascriptInterface
+                  public String getApps() {
+                      JSONArray arr = new JSONArray();
+                      try {
+                          PackageManager pm = getPackageManager();
+                          Intent main = new Intent(Intent.ACTION_MAIN, null);
+                          main.addCategory(Intent.CATEGORY_LAUNCHER);
+                          List<ResolveInfo> list = pm.queryIntentActivities(main, 0);
+                          Collections.sort(list, Comparator.comparing(r -> r.loadLabel(pm).toString().toLowerCase()));
+                          for (ResolveInfo ri : list) {
+                              JSONObject o = new JSONObject();
+                              o.put("name", ri.loadLabel(pm).toString());
+                              o.put("pkg", ri.activityInfo.packageName);
+                              arr.put(o);
+                          }
+                      } catch (Exception ignored) {}
+                      return arr.toString();
+                  }
+
+                  @JavascriptInterface
+                  public boolean launchApp(String pkg) {
+                      try {
+                          Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
+                          if (i != null) {
+                              startActivity(i);
+                              return true;
+                          }
+                      } catch (Exception ignored) {}
+                      return false;
+                  }
+
+                  @JavascriptInterface
+                  public int getBattery() {
+                      IntentFilter ifilter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+                      Intent b = registerReceiver(null, ifilter);
+                      if (b == null) return -1;
+                      int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                      int scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+                      return (scale > 0) ? (int)((level * 100f) / scale) : -1;
+                  }
+
+                  @JavascriptInterface
+                  public String listFiles(String relPath) {
+                      JSONArray arr = new JSONArray();
+                      try {
+                          File base = getFilesDir();
+                          File target = (relPath == null || relPath.isEmpty()) ? base : new File(base, relPath);
+                          File[] files = target.listFiles();
+                          if (files != null) {
+                              for (File f : files) {
+                                  JSONObject o = new JSONObject();
+                                  o.put("name", f.getName());
+                                  o.put("dir", f.isDirectory());
+                                  o.put("size", f.length());
+                                  arr.put(o);
+                              }
+                          }
+                      } catch (Exception ignored) {}
+                      return arr.toString();
+                  }
+
+                  @JavascriptInterface
+                  public String runCmd(String cmd) {
+                      StringBuilder out = new StringBuilder();
+                      Process p = null;
+                      try {
+                          File proot = new File(getApplicationInfo().nativeLibraryDir, "libproot.so");
+                          File rootfs = new File(getFilesDir(), "rootfs");
+                          ProcessBuilder pb;
+                          if (proot.exists() && rootfs.exists()) {
+                              pb = new ProcessBuilder(
+                                  proot.getAbsolutePath(), "-r", rootfs.getAbsolutePath(),
+                                  "-0", "-w", "/root", "-b", "/dev", "-b", "/proc", "-b", "/sys",
+                                  "/bin/sh", "-c", cmd
+                              );
+                          } else {
+                              pb = new ProcessBuilder("/system/bin/sh", "-c", cmd);
+                          }
+                          pb.directory(getFilesDir());
+                          pb.redirectErrorStream(true);
+                          p = pb.start();
+
+                          boolean finished = p.waitFor(10, TimeUnit.SECONDS);
+                          if (!finished) {
+                              p.destroyForcibly();
+                              return "[Timed out after 10s]\n";
+                          }
+
+                          BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
+                          String line;
+                          int count = 0;
+                          while ((line = r.readLine()) != null && count < 500) {
+                              out.append(line).append("\n");
+                              count++;
+                          }
+                          if (count >= 500) out.append("[Output truncated at 500 lines]\n");
+                      } catch (Exception e) {
+                          out.append("Error: ").append(e.getMessage());
+                      } finally {
+                          if (p != null) p.destroy();
+                      }
+                      return out.toString();
+                  }
+
+                  @JavascriptInterface
+                  public String getStatus() {
+                      File proot = new File(getApplicationInfo().nativeLibraryDir, "libproot.so");
+                      File rootfs = new File(getFilesDir(), "rootfs");
+                      return "OS: ${APP_NAME} v${APP_VERSION}\n"
+                           + "Sandbox: " + getFilesDir().getAbsolutePath() + "\n"
+                           + "PRoot Binary: " + (proot.exists() ? "Installed" : "Not bundled (using Android sh)") + "\n"
+                           + "Linux RootFS: " + (rootfs.exists() ? "Ready" : "Not extracted");
+                  }
+              }
+          }
+          EOF
+
+          # 3. Desktop Shell UI (assets/index.html)
+          cat <<'EOF' > apk_work/assets/index.html
+          <!DOCTYPE html>
+          <html>
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+          <title>Desktop OS</title>
+          <style>
+            * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+            body {
+              font-family: system-ui, -apple-system, sans-serif;
+              background: linear-gradient(135deg, #0f172a 0%, #1e293b 50%, #090d16 100%);
+              color: #f8fafc; height: 100vh; overflow: hidden; display: flex; flex-direction: column;
+            }
+            #topbar {
+              height: 32px; background: rgba(15,23,42,0.85); border-bottom: 1px solid rgba(255,255,255,0.08);
+              display: flex; align-items: center; justify-content: space-between; padding: 0 12px; font-size: 12px;
+            }
+            #desktop { flex: 1; position: relative; padding: 14px; overflow: hidden; }
+            .icon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(74px, 1fr)); gap: 12px; }
+            .desk-icon {
+              display: flex; flex-direction: column; align-items: center; padding: 8px 4px;
+              border-radius: 10px; text-align: center; font-size: 12px; cursor: pointer;
+            }
+            .desk-icon:active { background: rgba(255,255,255,0.12); }
+            .glyph {
+              width: 44px; height: 44px; border-radius: 12px; background: rgba(56,189,248,0.18);
+              border: 1px solid rgba(56,189,248,0.35); display: flex; align-items: center; justify-content: center;
+              font-size: 20px; margin-bottom: 6px;
+            }
+            .win {
+              position: absolute; top: 18px; left: 12px; right: 12px; bottom: 18px;
+              background: rgba(15,23,42,0.96); border: 1px solid rgba(255,255,255,0.16);
+              border-radius: 12px; display: none; flex-direction: column; overflow: hidden;
+              box-shadow: 0 20px 50px rgba(0,0,0,0.6);
+            }
+            .win.open { display: flex; }
+            .win-hdr {
+              height: 36px; background: rgba(30,41,59,0.95); padding: 0 12px;
+              display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 600;
+            }
+            .win-close { background: #ef4444; color: #fff; border: none; border-radius: 6px; padding: 3px 9px; font-size: 12px; }
+            .win-body { flex: 1; padding: 10px; overflow-y: auto; font-size: 13px; user-select: text; }
+            #term-out {
+              font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap;
+              color: #38bdf8; flex: 1; overflow-y: auto; padding-bottom: 8px;
+            }
+            #term-in-wrap { display: flex; gap: 6px; border-top: 1px solid rgba(255,255,255,0.1); padding-top: 8px; }
+            #term-in {
+              flex: 1; background: #020617; color: #f8fafc; border: 1px solid #334155;
+              border-radius: 6px; padding: 8px; font-family: ui-monospace, monospace; font-size: 13px;
+            }
+            #term-run, .action-btn {
+              background: #0284c7; color: #fff; border: none; border-radius: 6px;
+              padding: 8px 14px; font-weight: 600; font-size: 13px;
+            }
+            .app-row {
+              padding: 10px; border-bottom: 1px solid rgba(255,255,255,0.06);
+              display: flex; justify-content: space-between; align-items: center;
+            }
+            .app-row:active { background: rgba(255,255,255,0.08); }
+            #dock {
+              height: 52px; background: rgba(15,23,42,0.92); border-top: 1px solid rgba(255,255,255,0.1);
+              display: flex; align-items: center; justify-content: space-around; padding: 0 8px;
+            }
+            .dock-btn {
+              background: rgba(255,255,255,0.08); color: #f8fafc; border: 1px solid rgba(255,255,255,0.12);
+              border-radius: 8px; padding: 8px 14px; font-size: 12px; font-weight: 600;
+            }
+            #app-search {
+              width: 100%; background: #020617; color: #f8fafc; border: 1px solid #334155;
+              border-radius: 6px; padding: 8px; margin-bottom: 8px; font-size: 13px;
+            }
+          </style>
+          </head>
+          <body>
+            <div id="topbar">
+              <span><b id="os-title">Desktop</b></span>
+              <span><span id="bat">--%</span> &nbsp;|&nbsp; <span id="clk">00:00</span></span>
+            </div>
+
+            <div id="desktop">
+              <div class="icon-grid">
+                <div class="desk-icon" onclick="openWin('win-term')"><div class="glyph">&gt;_</div>Terminal</div>
+                <div class="desk-icon" onclick="openApps()"><div class="glyph">&#9638;</div>Apps</div>
+                <div class="desk-icon" onclick="openFiles()"><div class="glyph">&#128193;</div>Files</div>
+                <div class="desk-icon" onclick="openAbout()"><div class="glyph">&#9881;</div>System</div>
+              </div>
+
+              <!-- Terminal Window -->
+              <div id="win-term" class="win">
+                <div class="win-hdr"><span>Linux Terminal</span><button class="win-close" onclick="closeWin('win-term')">X</button></div>
+                <div class="win-body" style="display:flex;flex-direction:column;">
+                  <div id="term-out">Welcome to Shell.\nType any command (e.g., uname -a, ls -la, pwd)\n\n</div>
+                  <div id="term-in-wrap">
+                    <input id="term-in" placeholder="Enter command..." onkeydown="if(event.key==='Enter')runTerm()">
+                    <button id="term-run" onclick="runTerm()">Run</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Android Apps Window -->
+              <div id="win-apps" class="win">
+                <div class="win-hdr"><span>Installed Apps</span><button class="win-close" onclick="closeWin('win-apps')">X</button></div>
+                <div class="win-body">
+                  <input id="app-search" placeholder="Search apps..." oninput="renderApps()">
+                  <div id="apps-list"></div>
+                </div>
+              </div>
+
+              <!-- Files Window -->
+              <div id="win-files" class="win">
+                <div class="win-hdr"><span>Sandbox Files</span><button class="win-close" onclick="closeWin('win-files')">X</button></div>
+                <div class="win-body" id="files-list"></div>
+              </div>
+
+              <!-- System Info Window -->
+              <div id="win-about" class="win">
+                <div class="win-hdr"><span>System Status</span><button class="win-close" onclick="closeWin('win-about')">X</button></div>
+                <div class="win-body">
+                  <pre id="sys-status" style="font-family:ui-monospace,monospace;white-space:pre-wrap;color:#94a3b8;margin-bottom:14px;"></pre>
+                  <button class="action-btn" onclick="if(window.OS)OS.openSettings()">Open Android Settings</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="dock">
+              <button class="dock-btn" onclick="openApps()">Apps</button>
+              <button class="dock-btn" onclick="openWin('win-term')">Terminal</button>
+              <button class="dock-btn" onclick="openFiles()">Files</button>
+              <button class="dock-btn" onclick="openAbout()">System</button>
+            </div>
+
+          <script>
+            let allApps = [];
+            if (window.OS) {
+              const name = OS.getAppName();
+              document.getElementById('os-title').textContent = name + ' Desktop';
+              document.getElementById('term-out').textContent = 'Welcome to ' + name + ' Shell.\nType any command (e.g., uname -a, ls -la, pwd)\n\n';
+            }
+
+            function tick() {
+              const d = new Date();
+              document.getElementById('clk').textContent = d.toTimeString().slice(0,5);
+              if (window.OS) document.getElementById('bat').textContent = OS.getBattery() + '%';
+            }
+            tick(); setInterval(tick, 10000);
+
+            function openWin(id) {
+              document.querySelectorAll('.win').forEach(w => w.classList.remove('open'));
+              document.getElementById(id).classList.add('open');
+            }
+            function closeWin(id) { document.getElementById(id).classList.remove('open'); }
+
+            function runTerm() {
+              const inp = document.getElementById('term-in');
+              const out = document.getElementById('term-out');
+              const cmd = inp.value.trim();
+              if (!cmd) return;
+              inp.value = '';
+              out.textContent += '$ ' + cmd + '\n';
+              if (window.OS) out.textContent += OS.runCmd(cmd) + '\n';
+              out.scrollTop = out.scrollHeight;
+            }
+
+            function openApps() {
+              openWin('win-apps');
+              if (window.OS && allApps.length === 0) {
+                try { allApps = JSON.parse(OS.getApps()); } catch(e) {}
+              }
+              renderApps();
+            }
+            function renderApps() {
+              const q = document.getElementById('app-search').value.toLowerCase();
+              const list = document.getElementById('apps-list');
+              list.innerHTML = '';
+              allApps.filter(a => a.name.toLowerCase().includes(q)).forEach(a => {
+                const row = document.createElement('div');
+                row.className = 'app-row';
+                const label = document.createElement('span');
+                label.textContent = a.name;
+                const badge = document.createElement('span');
+                badge.textContent = 'Open';
+                badge.style.color = '#64748b';
+                badge.style.fontSize = '11px';
+                row.appendChild(label);
+                row.appendChild(badge);
+                row.onclick = () => { if (window.OS) OS.launchApp(a.pkg); };
+                list.appendChild(row);
+              });
+            }
+
+            function openFiles() {
+              openWin('win-files');
+              const box = document.getElementById('files-list');
+              box.innerHTML = '';
+              if (!window.OS) return;
+              const files = JSON.parse(OS.listFiles(''));
+              if (!files.length) { box.textContent = 'Sandbox is empty.'; return; }
+              files.forEach(f => {
+                const r = document.createElement('div');
+                r.className = 'app-row';
+                r.textContent = (f.dir ? '[DIR] ' : '[FILE] ') + f.name + ' (' + f.size + ' B)';
+                box.appendChild(r);
+              });
+            }
+
+            function openAbout() {
+              openWin('win-about');
+              if (window.OS) document.getElementById('sys-status').textContent = OS.getStatus();
+            }
+          </script>
+          </body>
+          </html>
+          EOF
+
+          # 4. Compile Java -> classes.dex
+          javac --release 11 -cp "$AJ" -d apk_work/obj "$PKG_DIR/MainActivity.java"
+          "$BT/d8" --lib "$AJ" --output apk_work/dex $(find apk_work/obj -name "*.class")
+
+          # 5. Link manifest + assets into base APK
+          "$BT/aapt2" link -o apk_work/unsigned.apk \
+            -I "$AJ" \
+            --manifest apk_work/AndroidManifest.xml \
+            -A apk_work/assets
+
+          # 6. Inject classes.dex & optional native proot binary
+          (cd apk_work/dex && zip -u ../unsigned.apk classes.dex)
+          if [ -f apk_work/lib/arm64-v8a/libproot.so ]; then
+            (cd apk_work && zip -u unsigned.apk lib/arm64-v8a/libproot.so)
+          fi
+
+          # 7. Align & Sign
+          "$BT/zipalign" -f -p 4 apk_work/unsigned.apk apk_work/aligned.apk
+          keytool -genkeypair -v -keystore apk_work/debug.keystore \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=${APP_NAME},O=${APP_MAINTAINER},C=US"
+          "$BT/apksigner" sign \
+            --ks apk_work/debug.keystore \
+            --ks-pass pass:android \
+            --out "${APP_SLUG}-android.apk" \
+            apk_work/aligned.apk
+
+          ls -lh "${APP_SLUG}-android.apk"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_SLUG }}-android
+          path: ${{ env.APP_SLUG }}-android.apk
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "${{ env.APP_NAME }} v${{ env.APP_VERSION }} — Desktop OS Launcher"
+          body: "Installable Android Home Launcher & Linux-ready Desktop OS Shell (no root, no flashing, no Gradle)."
+          files: "${{ env.APP_SLUG }}-android.apk"
+          make_latest: true
