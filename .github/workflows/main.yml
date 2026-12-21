@@ -1,4 +1,4 @@
-name: Build Desktop OS Launcher (Android APK — Zero Gradle)
+name: Build Desktop OS Launcher (Android APK — Full Desktop OS v2.1, Multi-Mirror Fallbacks)
 
 on:
   push:
@@ -14,9 +14,18 @@ env:
   APP_NAME: "OmniOS"
   APP_ID: "dev.omnios.launcher"
   APP_SLUG: "omnios"
-  APP_VERSION: "1.0.0"
-  APP_VERSION_CODE: "1"
+  APP_VERSION: "2.1.0"
+  APP_VERSION_CODE: "5"
   APP_MAINTAINER: "OmniOS"
+
+  # Debian ARM64 RootFS mirrors (tried in order inside the app)
+  DEBIAN_ROOTFS_URL_1: "https://github.com/debuerreotype/docker-debian-artifacts/raw/dist-arm64v8/stable/slim/rootfs.tar.xz"
+  DEBIAN_ROOTFS_URL_2: "https://github.com/termux/proot-distro/releases/download/v4.17.3/debian-bookworm-aarch64-pd-v4.17.3.tar.xz"
+
+  # PRoot ARM64 static binary mirrors (tried in order during GitHub Actions build)
+  PROOT_URL_1: "https://raw.githubusercontent.com/green-green-avk/AnotherTerm-proot/master/jniLibs/arm64-v8a/libproot.so"
+  PROOT_URL_2: "https://github.com/proot-me/proot-static-build/raw/master/static/proot-arm64"
+  PROOT_URL_3: "https://github.com/theshoqanebi/static-proot-arm/releases/download/arm-build/proot"
 
 jobs:
   build-android-os:
@@ -26,7 +35,7 @@ jobs:
         with:
           ref: main
 
-      - name: Package & Sign Desktop OS Launcher APK (No Gradle — ~10s)
+      - name: Package & Sign Full Desktop OS APK (No Gradle — ~12s)
         run: |
           BT=$(ls -d ${ANDROID_HOME}/build-tools/* | sort -V | tail -n 1)
           AJ=$(ls -d ${ANDROID_HOME}/platforms/android-* | sort -V | tail -n 1)/android.jar
@@ -34,14 +43,29 @@ jobs:
 
           mkdir -p "$PKG_DIR" apk_work/obj apk_work/dex apk_work/lib/arm64-v8a apk_work/assets
 
-          # Bundle proot binary if present in repo
+          # 0. Bundle proot (repo file first, then try each fallback URL in order)
           if [ -f "linux/proot" ]; then
             cp linux/proot apk_work/lib/arm64-v8a/libproot.so
+            echo "Using repo linux/proot"
+          else
+            FETCHED=0
+            for URL in "$PROOT_URL_1" "$PROOT_URL_2" "$PROOT_URL_3"; do
+              echo "Trying proot mirror: $URL"
+              if curl -fL --connect-timeout 15 --retry 2 -o apk_work/lib/arm64-v8a/libproot.so "$URL" && [ -s apk_work/lib/arm64-v8a/libproot.so ]; then
+                echo "Downloaded proot from $URL"
+                FETCHED=1
+                break
+              fi
+            done
+            if [ "$FETCHED" -eq 0 ]; then
+              echo "WARNING: All proot mirrors failed; terminal will fall back to Android sh."
+              rm -f apk_work/lib/arm64-v8a/libproot.so
+            fi
           fi
 
-          # Bundle Alpine rootfs if present in repo
-          if [ -f "linux/alpine-rootfs.tar.gz" ]; then
-            cp linux/alpine-rootfs.tar.gz apk_work/assets/alpine-rootfs.tar.gz
+          # Bundle optional pre-packaged Debian rootfs if present in repo
+          if [ -f "linux/debian-rootfs.tar.gz" ]; then
+            cp linux/debian-rootfs.tar.gz apk_work/assets/debian-rootfs.tar.gz
           fi
 
           # 1. AndroidManifest.xml (Home Launcher + extractNativeLibs for proot)
@@ -75,7 +99,7 @@ jobs:
           </manifest>
           EOF
 
-          # 2. MainActivity.java (WebView Shell + Hardened Android/Linux Bridge)
+          # 2. MainActivity.java (WebView Shell + Multi-Tab PRoot/Debian + Fallback Mirrors + Full FS + Monitor)
           cat <<EOF > "$PKG_DIR/MainActivity.java"
           package ${APP_ID};
 
@@ -86,6 +110,7 @@ jobs:
           import android.content.pm.ResolveInfo;
           import android.os.BatteryManager;
           import android.os.Bundle;
+          import android.os.StatFs;
           import android.provider.Settings;
           import android.webkit.JavascriptInterface;
           import android.webkit.WebSettings;
@@ -94,15 +119,36 @@ jobs:
           import org.json.JSONArray;
           import org.json.JSONObject;
           import java.io.BufferedReader;
+          import java.io.BufferedWriter;
           import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.FileReader;
+          import java.io.FileWriter;
+          import java.io.InputStream;
           import java.io.InputStreamReader;
+          import java.io.OutputStreamWriter;
+          import java.net.URL;
           import java.util.Collections;
           import java.util.Comparator;
+          import java.util.HashMap;
           import java.util.List;
+          import java.util.Map;
           import java.util.concurrent.TimeUnit;
 
           public class MainActivity extends Activity {
               private WebView wv;
+              private volatile String installLog = "Idle";
+
+              private static class ShellSession {
+                  Process proc;
+                  BufferedWriter in;
+                  final StringBuilder buf = new StringBuilder();
+                  volatile boolean running = false;
+                  volatile String mode = "Stopped";
+              }
+
+              private final Map<String, ShellSession> sessions = new HashMap<>();
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
@@ -112,10 +158,49 @@ jobs:
                   s.setJavaScriptEnabled(true);
                   s.setDomStorageEnabled(true);
                   s.setAllowFileAccess(true);
+                  s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
                   wv.setWebViewClient(new WebViewClient());
                   wv.addJavascriptInterface(new OSBridge(), "OS");
                   wv.loadUrl("file:///android_asset/index.html");
                   setContentView(wv);
+
+                  // Auto-extract bundled debian-rootfs.tar.gz if present and not yet extracted
+                  autoExtractBundledRootfs();
+              }
+
+              private void autoExtractBundledRootfs() {
+                  File rootfs = new File(getFilesDir(), "rootfs");
+                  if (new File(rootfs, "usr/bin/apt").exists()) return;
+                  new Thread(() -> {
+                      try (InputStream in = getAssets().open("debian-rootfs.tar.gz")) {
+                          installLog = "Extracting bundled rootfs...";
+                          rootfs.mkdirs();
+                          File tar = new File(getFilesDir(), "bundled-rootfs.tar.gz");
+                          try (FileOutputStream out = new FileOutputStream(tar)) {
+                              byte[] b = new byte[8192];
+                              int n;
+                              while ((n = in.read(b)) != -1) out.write(b, 0, n);
+                          }
+                          ProcessBuilder pb = new ProcessBuilder("/system/bin/tar", "-xzf", tar.getAbsolutePath(), "-C", rootfs.getAbsolutePath());
+                          pb.redirectErrorStream(true);
+                          pb.start().waitFor(120, TimeUnit.SECONDS);
+                          writeResolvConf(rootfs);
+                          tar.delete();
+                          installLog = new File(rootfs, "usr/bin/apt").exists() ? "Ready (bundled apt)" : "Bundled extract failed";
+                      } catch (Exception ignored) {
+                          // No bundled rootfs in assets; user can install via System button
+                      }
+                  }).start();
+              }
+
+              private void writeResolvConf(File rootfs) {
+                  try {
+                      File etc = new File(rootfs, "etc");
+                      etc.mkdirs();
+                      try (FileWriter fw = new FileWriter(new File(etc, "resolv.conf"))) {
+                          fw.write("nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 9.9.9.9\n");
+                      }
+                  } catch (Exception ignored) {}
               }
 
               @Override
@@ -123,16 +208,122 @@ jobs:
                   // Intentionally empty for Home Launcher behavior
               }
 
+              @Override
+              protected void onDestroy() {
+                  synchronized (sessions) {
+                      for (ShellSession ss : sessions.values()) stopSession(ss);
+                      sessions.clear();
+                  }
+                  super.onDestroy();
+              }
+
+              private void stopSession(ShellSession ss) {
+                  if (ss == null) return;
+                  ss.running = false;
+                  try { if (ss.in != null) ss.in.close(); } catch (Exception ignored) {}
+                  try { if (ss.proc != null) ss.proc.destroyForcibly(); } catch (Exception ignored) {}
+                  ss.in = null;
+                  ss.proc = null;
+                  ss.mode = "Stopped";
+              }
+
+              private ShellSession getOrStartSession(String id, boolean forceRestart) {
+                  ShellSession ss;
+                  synchronized (sessions) {
+                      ss = sessions.get(id);
+                      if (ss == null) {
+                          ss = new ShellSession();
+                          sessions.put(id, ss);
+                      }
+                  }
+                  if (forceRestart || !ss.running) {
+                      stopSession(ss);
+                      try {
+                          File proot = new File(getApplicationInfo().nativeLibraryDir, "libproot.so");
+                          File rootfs = new File(getFilesDir(), "rootfs");
+                          ProcessBuilder pb;
+
+                          if (proot.exists() && new File(rootfs, "usr/bin/apt").exists()) {
+                              pb = new ProcessBuilder(
+                                  proot.getAbsolutePath(),
+                                  "-r", rootfs.getAbsolutePath(),
+                                  "-0",
+                                  "-w", "/root",
+                                  "-b", "/dev",
+                                  "-b", "/proc",
+                                  "-b", "/sys",
+                                  "-b", "/sdcard",
+                                  "/usr/bin/env", "-i",
+                                  "HOME=/root",
+                                  "TERM=xterm-256color",
+                                  "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                                  "/bin/bash", "-i"
+                              );
+                              ss.mode = "Debian ARM64 (proot)";
+                          } else {
+                              pb = new ProcessBuilder("/system/bin/sh", "-i");
+                              ss.mode = "Android sh";
+                          }
+
+                          pb.directory(getFilesDir());
+                          pb.redirectErrorStream(true);
+                          ss.proc = pb.start();
+                          ss.in = new BufferedWriter(new OutputStreamWriter(ss.proc.getOutputStream()));
+                          ss.running = true;
+
+                          final ShellSession ref = ss;
+                          final InputStreamReader reader = new InputStreamReader(ss.proc.getInputStream());
+                          new Thread(() -> {
+                              char[] buf = new char[2048];
+                              try {
+                                  int n;
+                                  while ((n = reader.read(buf)) != -1) {
+                                      synchronized (ref.buf) {
+                                          ref.buf.append(buf, 0, n);
+                                          if (ref.buf.length() > 65536) {
+                                              ref.buf.delete(0, ref.buf.length() - 65536);
+                                          }
+                                      }
+                                  }
+                              } catch (Exception ignored) {
+                              } finally {
+                                  ref.running = false;
+                                  synchronized (ref.buf) {
+                                      ref.buf.append("\n[Shell exited]\n");
+                                  }
+                              }
+                          }).start();
+                      } catch (Exception e) {
+                          synchronized (ss.buf) {
+                              ss.buf.append("Failed to start shell: ").append(e.getMessage()).append("\n");
+                          }
+                      }
+                  }
+                  return ss;
+              }
+
+              private File resolveSafePath(String absPath) {
+                  if (absPath == null || absPath.trim().isEmpty()) return getFilesDir();
+                  return new File(absPath);
+              }
+
               public class OSBridge {
                   @JavascriptInterface
-                  public String getAppName() {
-                      return "${APP_NAME}";
-                  }
+                  public String getAppName() { return "${APP_NAME}"; }
 
                   @JavascriptInterface
-                  public void openSettings() {
+                  public String getSandboxPath() { return getFilesDir().getAbsolutePath(); }
+
+                  @JavascriptInterface
+                  public void openAndroidSetting(String action) {
                       try {
-                          Intent i = new Intent(Settings.ACTION_SETTINGS);
+                          String a = Settings.ACTION_SETTINGS;
+                          if ("wifi".equals(action)) a = Settings.ACTION_WIFI_SETTINGS;
+                          else if ("bt".equals(action)) a = Settings.ACTION_BLUETOOTH_SETTINGS;
+                          else if ("display".equals(action)) a = Settings.ACTION_DISPLAY_SETTINGS;
+                          else if ("home".equals(action)) a = Settings.ACTION_HOME_SETTINGS;
+                          else if ("apps".equals(action)) a = Settings.ACTION_APPLICATION_SETTINGS;
+                          Intent i = new Intent(a);
                           i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                           startActivity(i);
                       } catch (Exception ignored) {}
@@ -161,10 +352,7 @@ jobs:
                   public boolean launchApp(String pkg) {
                       try {
                           Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
-                          if (i != null) {
-                              startActivity(i);
-                              return true;
-                          }
+                          if (i != null) { startActivity(i); return true; }
                       } catch (Exception ignored) {}
                       return false;
                   }
@@ -180,16 +368,41 @@ jobs:
                   }
 
                   @JavascriptInterface
-                  public String listFiles(String relPath) {
+                  public String getSysMetrics() {
+                      JSONObject o = new JSONObject();
+                      try {
+                          long totalMem = 0, availMem = 0;
+                          try (BufferedReader br = new BufferedReader(new FileReader("/proc/meminfo"))) {
+                              String line;
+                              while ((line = br.readLine()) != null) {
+                                  if (line.startsWith("MemTotal:")) totalMem = Long.parseLong(line.replaceAll("\\D+", ""));
+                                  else if (line.startsWith("MemAvailable:")) availMem = Long.parseLong(line.replaceAll("\\D+", ""));
+                              }
+                          }
+                          StatFs sf = new StatFs(getFilesDir().getAbsolutePath());
+                          long totalDisk = sf.getTotalBytes() / (1024 * 1024);
+                          long freeDisk = sf.getAvailableBytes() / (1024 * 1024);
+                          o.put("memTotalMB", totalMem / 1024);
+                          o.put("memUsedMB", (totalMem - availMem) / 1024);
+                          o.put("diskTotalMB", totalDisk);
+                          o.put("diskFreeMB", freeDisk);
+                          o.put("battery", getBattery());
+                      } catch (Exception ignored) {}
+                      return o.toString();
+                  }
+
+                  // Full File Manager API
+                  @JavascriptInterface
+                  public String listDir(String path) {
                       JSONArray arr = new JSONArray();
                       try {
-                          File base = getFilesDir();
-                          File target = (relPath == null || relPath.isEmpty()) ? base : new File(base, relPath);
+                          File target = resolveSafePath(path);
                           File[] files = target.listFiles();
                           if (files != null) {
                               for (File f : files) {
                                   JSONObject o = new JSONObject();
                                   o.put("name", f.getName());
+                                  o.put("path", f.getAbsolutePath());
                                   o.put("dir", f.isDirectory());
                                   o.put("size", f.length());
                                   arr.put(o);
@@ -200,62 +413,189 @@ jobs:
                   }
 
                   @JavascriptInterface
-                  public String runCmd(String cmd) {
-                      StringBuilder out = new StringBuilder();
-                      Process p = null;
+                  public String readFile(String path) {
                       try {
-                          File proot = new File(getApplicationInfo().nativeLibraryDir, "libproot.so");
-                          File rootfs = new File(getFilesDir(), "rootfs");
-                          ProcessBuilder pb;
-                          if (proot.exists() && rootfs.exists()) {
-                              pb = new ProcessBuilder(
-                                  proot.getAbsolutePath(), "-r", rootfs.getAbsolutePath(),
-                                  "-0", "-w", "/root", "-b", "/dev", "-b", "/proc", "-b", "/sys",
-                                  "/bin/sh", "-c", cmd
-                              );
-                          } else {
-                              pb = new ProcessBuilder("/system/bin/sh", "-c", cmd);
-                          }
-                          pb.directory(getFilesDir());
-                          pb.redirectErrorStream(true);
-                          p = pb.start();
-
-                          boolean finished = p.waitFor(10, TimeUnit.SECONDS);
-                          if (!finished) {
-                              p.destroyForcibly();
-                              return "[Timed out after 10s]\n";
-                          }
-
-                          BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-                          String line;
-                          int count = 0;
-                          while ((line = r.readLine()) != null && count < 500) {
-                              out.append(line).append("\n");
-                              count++;
-                          }
-                          if (count >= 500) out.append("[Output truncated at 500 lines]\n");
+                          File f = new File(path);
+                          if (!f.exists() || f.length() > 512 * 1024) return "[File missing or >512KB]";
+                          byte[] data = new byte[(int) f.length()];
+                          try (FileInputStream in = new FileInputStream(f)) { in.read(data); }
+                          return new String(data, "UTF-8");
                       } catch (Exception e) {
-                          out.append("Error: ").append(e.getMessage());
-                      } finally {
-                          if (p != null) p.destroy();
+                          return "Error: " + e.getMessage();
                       }
-                      return out.toString();
+                  }
+
+                  @JavascriptInterface
+                  public boolean writeFile(String path, String content) {
+                      try {
+                          File f = new File(path);
+                          File parent = f.getParentFile();
+                          if (parent != null) parent.mkdirs();
+                          try (FileOutputStream out = new FileOutputStream(f)) {
+                              out.write(content.getBytes("UTF-8"));
+                          }
+                          return true;
+                      } catch (Exception e) {
+                          return false;
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public boolean deletePath(String path) {
+                      try {
+                          File f = new File(path);
+                          return f.exists() && f.delete();
+                      } catch (Exception e) {
+                          return false;
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public boolean makeDir(String path) {
+                      try { return new File(path).mkdirs(); } catch (Exception e) { return false; }
+                  }
+
+                  // Multi-Tab Persistent Shell API
+                  @JavascriptInterface
+                  public String startShell(String id) {
+                      return getOrStartSession(id, false).mode;
+                  }
+
+                  @JavascriptInterface
+                  public String restartShell(String id) {
+                      return getOrStartSession(id, true).mode;
+                  }
+
+                  @JavascriptInterface
+                  public boolean sendInput(String id, String line, boolean addNewline) {
+                      try {
+                          ShellSession ss = getOrStartSession(id, false);
+                          if (ss.in != null) {
+                              ss.in.write(addNewline ? (line + "\n") : line);
+                              ss.in.flush();
+                              return true;
+                          }
+                      } catch (Exception ignored) {}
+                      return false;
+                  }
+
+                  @JavascriptInterface
+                  public String readOutput(String id) {
+                      ShellSession ss;
+                      synchronized (sessions) { ss = sessions.get(id); }
+                      if (ss == null) return "";
+                      synchronized (ss.buf) {
+                          if (ss.buf.length() == 0) return "";
+                          String out = ss.buf.toString();
+                          ss.buf.setLength(0);
+                          return out;
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void cloneRepo(String id, String repoUrl) {
+                      if (repoUrl == null || repoUrl.trim().isEmpty()) return;
+                      String safeUrl = repoUrl.trim().replaceAll("[^a-zA-Z0-9._:/@-]", "");
+                      if (!safeUrl.startsWith("https://") && !safeUrl.startsWith("http://")) return;
+                      sendInput(id, "mkdir -p /root/projects && cd /root/projects && (command -v git >/dev/null 2>&1 || (apt-get update && apt-get install -y git)) && git clone " + safeUrl, true);
+                  }
+
+                  @JavascriptInterface
+                  public void installLinuxApp(String id, String pkgName) {
+                      if (pkgName == null || pkgName.trim().isEmpty()) return;
+                      String safePkg = pkgName.trim().replaceAll("[^a-zA-Z0-9.+_ -]", "");
+                      sendInput(id, "apt-get update && apt-get install -y " + safePkg, true);
+                  }
+
+                  @JavascriptInterface
+                  public String installDebian() {
+                      File rootfs = new File(getFilesDir(), "rootfs");
+                      if (new File(rootfs, "usr/bin/apt").exists()) {
+                          installLog = "Already installed";
+                          return "Debian (apt) is already installed. Restart Terminal to switch.\n";
+                      }
+                      installLog = "Starting download...";
+                      new Thread(() -> {
+                          String[] mirrors = new String[] {
+                              "${DEBIAN_ROOTFS_URL_1}",
+                              "${DEBIAN_ROOTFS_URL_2}"
+                          };
+                          rootfs.mkdirs();
+                          File tar = new File(getFilesDir(), "debian-arm64.tar");
+                          boolean downloaded = false;
+
+                          for (int i = 0; i < mirrors.length; i++) {
+                              String mirror = mirrors[i];
+                              if (mirror == null || mirror.trim().isEmpty()) continue;
+                              installLog = "Downloading from mirror " + (i + 1) + "/" + mirrors.length + "...";
+                              try (InputStream in = new URL(mirror).openStream();
+                                   FileOutputStream out = new FileOutputStream(tar)) {
+                                  byte[] buf = new byte[8192];
+                                  int n;
+                                  while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                                  if (tar.length() > 1024 * 1024) {
+                                      downloaded = true;
+                                      break;
+                                  }
+                              } catch (Exception e) {
+                                  installLog = "Mirror " + (i + 1) + " failed: " + e.getMessage();
+                              }
+                          }
+
+                          if (!downloaded) {
+                              installLog = "Error: All Debian mirrors failed.";
+                              return;
+                          }
+
+                          try {
+                              installLog = "Extracting...";
+                              ProcessBuilder pb = new ProcessBuilder("/system/bin/tar", "-xf", tar.getAbsolutePath(), "-C", rootfs.getAbsolutePath());
+                              pb.redirectErrorStream(true);
+                              pb.start().waitFor(120, TimeUnit.SECONDS);
+
+                              // If apt is inside a nested subfolder (e.g., debian-bookworm-aarch64/), flatten it
+                              if (!new File(rootfs, "usr/bin/apt").exists()) {
+                                  File[] kids = rootfs.listFiles();
+                                  if (kids != null) {
+                                      for (File k : kids) {
+                                          if (k.isDirectory() && new File(k, "usr/bin/apt").exists()) {
+                                              new ProcessBuilder("/system/bin/sh", "-c",
+                                                  "cp -a '" + k.getAbsolutePath() + "/.' '" + rootfs.getAbsolutePath() + "/' && rm -rf '" + k.getAbsolutePath() + "'")
+                                                  .start().waitFor(60, TimeUnit.SECONDS);
+                                              break;
+                                          }
+                                      }
+                                  }
+                              }
+
+                              writeResolvConf(rootfs);
+                              tar.delete();
+                              installLog = new File(rootfs, "usr/bin/apt").exists()
+                                  ? "Ready (apt installed)"
+                                  : "Extract failed (check tablet tar/xz support)";
+                          } catch (Exception e) {
+                              installLog = "Extract error: " + e.getMessage();
+                          }
+                      }).start();
+                      return "Downloading Debian ARM64 with automatic mirror fallback... Check System status in ~30s.\n";
                   }
 
                   @JavascriptInterface
                   public String getStatus() {
                       File proot = new File(getApplicationInfo().nativeLibraryDir, "libproot.so");
                       File rootfs = new File(getFilesDir(), "rootfs");
+                      boolean hasApt = new File(rootfs, "usr/bin/apt").exists();
                       return "OS: ${APP_NAME} v${APP_VERSION}\n"
                            + "Sandbox: " + getFilesDir().getAbsolutePath() + "\n"
-                           + "PRoot Binary: " + (proot.exists() ? "Installed" : "Not bundled (using Android sh)") + "\n"
-                           + "Linux RootFS: " + (rootfs.exists() ? "Ready" : "Not extracted");
+                           + "PRoot Binary: " + (proot.exists() ? "Installed" : "Missing") + "\n"
+                           + "Debian RootFS (apt): " + (hasApt ? "Ready" : "Not installed") + "\n"
+                           + "Installer: " + installLog;
                   }
               }
           }
           EOF
 
-          # 3. Desktop Shell UI (assets/index.html)
+          # 3. Full Desktop Shell UI (Draggable/Resizable Windows, Multi-Tab Terminal, Quick-Key Bar, Editor, Browser/noVNC, Monitor, Themes)
           cat <<'EOF' > apk_work/assets/index.html
           <!DOCTYPE html>
           <html>
@@ -269,161 +609,535 @@ jobs:
               font-family: system-ui, -apple-system, sans-serif;
               background: linear-gradient(135deg, #0f172a 0%, #1e293b 50%, #090d16 100%);
               color: #f8fafc; height: 100vh; overflow: hidden; display: flex; flex-direction: column;
+              transition: background 0.3s ease;
             }
             #topbar {
-              height: 32px; background: rgba(15,23,42,0.85); border-bottom: 1px solid rgba(255,255,255,0.08);
-              display: flex; align-items: center; justify-content: space-between; padding: 0 12px; font-size: 12px;
+              height: 34px; background: rgba(15,23,42,0.88); border-bottom: 1px solid rgba(255,255,255,0.08);
+              display: flex; align-items: center; justify-content: space-between; padding: 0 12px; font-size: 12px; z-index: 9999;
             }
+            .top-right { display: flex; gap: 10px; align-items: center; }
+            .top-pill { background: rgba(255,255,255,0.08); padding: 3px 8px; border-radius: 6px; cursor: pointer; }
             #desktop { flex: 1; position: relative; padding: 14px; overflow: hidden; }
-            .icon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(74px, 1fr)); gap: 12px; }
+            .icon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(74px, 1fr)); gap: 12px; max-width: 420px; }
             .desk-icon {
               display: flex; flex-direction: column; align-items: center; padding: 8px 4px;
               border-radius: 10px; text-align: center; font-size: 12px; cursor: pointer;
             }
-            .desk-icon:active { background: rgba(255,255,255,0.12); }
+            .desk-icon:active { background: rgba(255,255,255,0.14); }
             .glyph {
               width: 44px; height: 44px; border-radius: 12px; background: rgba(56,189,248,0.18);
               border: 1px solid rgba(56,189,248,0.35); display: flex; align-items: center; justify-content: center;
               font-size: 20px; margin-bottom: 6px;
             }
             .win {
-              position: absolute; top: 18px; left: 12px; right: 12px; bottom: 18px;
-              background: rgba(15,23,42,0.96); border: 1px solid rgba(255,255,255,0.16);
+              position: absolute; top: 24px; left: 20px; width: min(680px, 92vw); height: min(500px, 78vh);
+              background: rgba(15,23,42,0.96); border: 1px solid rgba(255,255,255,0.18);
               border-radius: 12px; display: none; flex-direction: column; overflow: hidden;
-              box-shadow: 0 20px 50px rgba(0,0,0,0.6);
+              box-shadow: 0 20px 50px rgba(0,0,0,0.65); resize: both;
             }
             .win.open { display: flex; }
+            .win.max { top: 0 !important; left: 0 !important; width: 100% !important; height: 100% !important; border-radius: 0; }
             .win-hdr {
-              height: 36px; background: rgba(30,41,59,0.95); padding: 0 12px;
+              height: 36px; background: rgba(30,41,59,0.96); padding: 0 10px; cursor: move; touch-action: none;
               display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 600;
             }
-            .win-close { background: #ef4444; color: #fff; border: none; border-radius: 6px; padding: 3px 9px; font-size: 12px; }
-            .win-body { flex: 1; padding: 10px; overflow-y: auto; font-size: 13px; user-select: text; }
+            .hdr-btns { display: flex; gap: 5px; align-items: center; }
+            .win-btn { background: #334155; color: #fff; border: none; border-radius: 5px; padding: 3px 8px; font-size: 11px; }
+            .win-close { background: #ef4444; color: #fff; border: none; border-radius: 5px; padding: 3px 8px; font-size: 11px; }
+            .win-body { flex: 1; padding: 10px; overflow-y: auto; font-size: 13px; user-select: text; display: flex; flex-direction: column; }
+            .tab-bar { display: flex; gap: 6px; margin-bottom: 6px; }
+            .tab { background: #1e293b; color: #cbd5e1; border: none; border-radius: 6px; padding: 4px 10px; font-size: 12px; }
+            .tab.active { background: #0284c7; color: #fff; }
             #term-out {
               font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap;
-              color: #38bdf8; flex: 1; overflow-y: auto; padding-bottom: 8px;
+              color: #38bdf8; flex: 1; overflow-y: auto; padding-bottom: 8px; word-break: break-word; background: #020617;
+              padding: 8px; border-radius: 6px; margin-bottom: 6px;
             }
-            #term-in-wrap { display: flex; gap: 6px; border-top: 1px solid rgba(255,255,255,0.1); padding-top: 8px; }
-            #term-in {
-              flex: 1; background: #020617; color: #f8fafc; border: 1px solid #334155;
-              border-radius: 6px; padding: 8px; font-family: ui-monospace, monospace; font-size: 13px;
+            .qkeys { display: flex; gap: 4px; overflow-x: auto; margin-bottom: 6px; padding-bottom: 2px; }
+            .qk { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 5px; padding: 4px 9px; font-size: 11px; font-family: monospace; white-space: nowrap; }
+            #term-in-wrap { display: flex; gap: 6px; }
+            input, textarea {
+              background: #020617; color: #f8fafc; border: 1px solid #334155;
+              border-radius: 6px; padding: 8px; font-size: 13px;
             }
-            #term-run, .action-btn {
+            #term-in { flex: 1; font-family: ui-monospace, monospace; }
+            .btn {
               background: #0284c7; color: #fff; border: none; border-radius: 6px;
-              padding: 8px 14px; font-weight: 600; font-size: 13px;
+              padding: 7px 12px; font-weight: 600; font-size: 12px; cursor: pointer;
             }
-            .app-row {
-              padding: 10px; border-bottom: 1px solid rgba(255,255,255,0.06);
-              display: flex; justify-content: space-between; align-items: center;
+            .btn.green { background: #059669; }
+            .btn.red { background: #dc2626; }
+            .btn.gray { background: #334155; }
+            .row {
+              padding: 8px; border-bottom: 1px solid rgba(255,255,255,0.06);
+              display: flex; justify-content: space-between; align-items: center; gap: 8px;
             }
-            .app-row:active { background: rgba(255,255,255,0.08); }
+            .row:active { background: rgba(255,255,255,0.08); }
             #dock {
-              height: 52px; background: rgba(15,23,42,0.92); border-top: 1px solid rgba(255,255,255,0.1);
-              display: flex; align-items: center; justify-content: space-around; padding: 0 8px;
+              height: 50px; background: rgba(15,23,42,0.92); border-top: 1px solid rgba(255,255,255,0.1);
+              display: flex; align-items: center; gap: 6px; padding: 0 10px; overflow-x: auto; z-index: 9999;
             }
             .dock-btn {
-              background: rgba(255,255,255,0.08); color: #f8fafc; border: 1px solid rgba(255,255,255,0.12);
-              border-radius: 8px; padding: 8px 14px; font-size: 12px; font-weight: 600;
+              background: rgba(255,255,255,0.09); color: #f8fafc; border: 1px solid rgba(255,255,255,0.14);
+              border-radius: 8px; padding: 7px 12px; font-size: 12px; font-weight: 600; white-space: nowrap;
             }
-            #app-search {
-              width: 100%; background: #020617; color: #f8fafc; border: 1px solid #334155;
-              border-radius: 6px; padding: 8px; margin-bottom: 8px; font-size: 13px;
-            }
+            .bar-bg { width: 100%; height: 10px; background: #1e293b; border-radius: 5px; overflow: hidden; margin: 4px 0 10px; }
+            .bar-fill { height: 100%; background: #38bdf8; }
           </style>
           </head>
           <body>
             <div id="topbar">
-              <span><b id="os-title">Desktop</b></span>
-              <span><span id="bat">--%</span> &nbsp;|&nbsp; <span id="clk">00:00</span></span>
+              <span><b id="os-title">OmniOS</b> Desktop</span>
+              <div class="top-right">
+                <span class="top-pill" onclick="openWin('win-mon')">RAM <span id="top-ram">--</span></span>
+                <span class="top-pill" onclick="openWin('win-qs')">Quick</span>
+                <span id="bat">--%</span>
+                <span id="clk">00:00</span>
+              </div>
             </div>
 
             <div id="desktop">
               <div class="icon-grid">
-                <div class="desk-icon" onclick="openWin('win-term')"><div class="glyph">&gt;_</div>Terminal</div>
-                <div class="desk-icon" onclick="openApps()"><div class="glyph">&#9638;</div>Apps</div>
+                <div class="desk-icon" onclick="openTerm()"><div class="glyph">&gt;_</div>Terminal</div>
+                <div class="desk-icon" onclick="openWin('win-linux')"><div class="glyph">&#128039;</div>Linux</div>
                 <div class="desk-icon" onclick="openFiles()"><div class="glyph">&#128193;</div>Files</div>
+                <div class="desk-icon" onclick="openWin('win-edit')"><div class="glyph">&#9998;</div>Editor</div>
+                <div class="desk-icon" onclick="openWin('win-web')"><div class="glyph">&#127760;</div>Browser</div>
+                <div class="desk-icon" onclick="openApps()"><div class="glyph">&#9638;</div>Apps</div>
+                <div class="desk-icon" onclick="openWin('win-mon')"><div class="glyph">&#128202;</div>Monitor</div>
                 <div class="desk-icon" onclick="openAbout()"><div class="glyph">&#9881;</div>System</div>
               </div>
 
-              <!-- Terminal Window -->
+              <!-- Multi-Tab Terminal Window -->
               <div id="win-term" class="win">
-                <div class="win-hdr"><span>Linux Terminal</span><button class="win-close" onclick="closeWin('win-term')">X</button></div>
-                <div class="win-body" style="display:flex;flex-direction:column;">
-                  <div id="term-out">Welcome to Shell.\nType any command (e.g., uname -a, ls -la, pwd)\n\n</div>
+                <div class="win-hdr" data-drag="win-term">
+                  <span id="term-title">Terminal</span>
+                  <div class="hdr-btns">
+                    <button class="win-btn" onclick="restartTerm()">Restart</button>
+                    <button class="win-btn" onclick="clearTerm()">Clear</button>
+                    <button class="win-btn" onclick="toggleMax('win-term')">[]</button>
+                    <button class="win-close" onclick="closeWin('win-term')">X</button>
+                  </div>
+                </div>
+                <div class="win-body">
+                  <div class="tab-bar">
+                    <button class="tab active" id="tbtn-t1" onclick="switchTab('t1')">Tab 1</button>
+                    <button class="tab" id="tbtn-t2" onclick="switchTab('t2')">Tab 2</button>
+                    <button class="tab" id="tbtn-t3" onclick="switchTab('t3')">Tab 3</button>
+                  </div>
+                  <div id="term-out">Starting shell...\n</div>
+                  <div class="qkeys">
+                    <button class="qk" onclick="histNav(-1)">&#9650;</button>
+                    <button class="qk" onclick="histNav(1)">&#9660;</button>
+                    <button class="qk" onclick="sendRaw('\u0003')">Ctrl+C</button>
+                    <button class="qk" onclick="sendRaw('\u0004')">Ctrl+D</button>
+                    <button class="qk" onclick="insKey(' | ')">|</button>
+                    <button class="qk" onclick="insKey('/')">/</button>
+                    <button class="qk" onclick="insKey('-')">-</button>
+                    <button class="qk" onclick="insKey('~')">~</button>
+                    <button class="qk" onclick="sendRaw('\t')">Tab</button>
+                  </div>
                   <div id="term-in-wrap">
-                    <input id="term-in" placeholder="Enter command..." onkeydown="if(event.key==='Enter')runTerm()">
-                    <button id="term-run" onclick="runTerm()">Run</button>
+                    <input id="term-in" placeholder="Enter command..." onkeydown="if(event.key==='Enter')sendTerm()">
+                    <button class="btn" onclick="sendTerm()">Send</button>
                   </div>
                 </div>
               </div>
 
-              <!-- Android Apps Window -->
-              <div id="win-apps" class="win">
-                <div class="win-hdr"><span>Installed Apps</span><button class="win-close" onclick="closeWin('win-apps')">X</button></div>
-                <div class="win-body">
-                  <input id="app-search" placeholder="Search apps..." oninput="renderApps()">
-                  <div id="apps-list"></div>
+              <!-- GitHub & Linux Apps -->
+              <div id="win-linux" class="win">
+                <div class="win-hdr" data-drag="win-linux">
+                  <span>GitHub &amp; Linux Apps</span>
+                  <div class="hdr-btns">
+                    <button class="win-btn" onclick="toggleMax('win-linux')">[]</button>
+                    <button class="win-close" onclick="closeWin('win-linux')">X</button>
+                  </div>
+                </div>
+                <div class="win-body" style="gap:10px;">
+                  <div>
+                    <div style="font-weight:600;margin-bottom:6px;">Clone GitHub Repo &rarr; /root/projects</div>
+                    <div style="display:flex;gap:6px;">
+                      <input id="git-url" placeholder="https://github.com/user/repo.git" style="flex:1;">
+                      <button class="btn green" onclick="doClone()">Clone</button>
+                    </div>
+                  </div>
+                  <div>
+                    <div style="font-weight:600;margin-bottom:6px;">One-Tap Linux Packages (apt)</div>
+                    <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                      <button class="btn" onclick="doPkg('python3 python3-pip')">Python 3</button>
+                      <button class="btn" onclick="doPkg('nodejs npm')">Node.js</button>
+                      <button class="btn" onclick="doPkg('git curl wget')">Git + Curl</button>
+                      <button class="btn" onclick="doPkg('nano vim')">Nano + Vim</button>
+                      <button class="btn" onclick="doPkg('htop neofetch')">htop + neofetch</button>
+                      <button class="btn" onclick="doPkg('openssh-client')">SSH</button>
+                      <button class="btn green" onclick="doPkg('xfce4 xfce4-terminal tigervnc-standalone-server novnc websockify')">XFCE + noVNC</button>
+                    </div>
+                  </div>
+                  <div style="color:#94a3b8;font-size:12px;">
+                    For GUI desktop after installing XFCE + noVNC, run:<br>
+                    <code>vncserver :1 -geometry 1280x720 &amp;&amp; websockify --web=/usr/share/novnc/ 6080 localhost:5901</code><br>
+                    Then open <b>Browser</b> &rarr; <code>http://127.0.0.1:6080/vnc.html</code>.
+                  </div>
                 </div>
               </div>
 
-              <!-- Files Window -->
+              <!-- Full File Manager -->
               <div id="win-files" class="win">
-                <div class="win-hdr"><span>Sandbox Files</span><button class="win-close" onclick="closeWin('win-files')">X</button></div>
-                <div class="win-body" id="files-list"></div>
+                <div class="win-hdr" data-drag="win-files">
+                  <span>File Manager</span>
+                  <div class="hdr-btns">
+                    <button class="win-btn" onclick="navDir('/sdcard')">/sdcard</button>
+                    <button class="win-btn" onclick="navDir(OS?OS.getSandboxPath():'')">Sandbox</button>
+                    <button class="win-btn" onclick="toggleMax('win-files')">[]</button>
+                    <button class="win-close" onclick="closeWin('win-files')">X</button>
+                  </div>
+                </div>
+                <div class="win-body">
+                  <div style="display:flex;gap:6px;margin-bottom:8px;">
+                    <input id="fm-path" style="flex:1;padding:6px;font-size:12px;" readonly>
+                    <button class="btn gray" onclick="upDir()">Up</button>
+                    <button class="btn" onclick="newFile()">+File</button>
+                    <button class="btn" onclick="newFolder()">+Dir</button>
+                  </div>
+                  <div id="files-list" style="overflow-y:auto;flex:1;"></div>
+                </div>
               </div>
 
-              <!-- System Info Window -->
-              <div id="win-about" class="win">
-                <div class="win-hdr"><span>System Status</span><button class="win-close" onclick="closeWin('win-about')">X</button></div>
+              <!-- Built-in Code / Text Editor -->
+              <div id="win-edit" class="win">
+                <div class="win-hdr" data-drag="win-edit">
+                  <span>Code Editor</span>
+                  <div class="hdr-btns">
+                    <button class="win-btn" onclick="saveEditor()">Save</button>
+                    <button class="win-btn" onclick="toggleMax('win-edit')">[]</button>
+                    <button class="win-close" onclick="closeWin('win-edit')">X</button>
+                  </div>
+                </div>
+                <div class="win-body" style="gap:6px;">
+                  <input id="ed-path" placeholder="/path/to/file.py" style="width:100%;font-family:monospace;padding:6px;">
+                  <textarea id="ed-body" style="flex:1;width:100%;font-family:ui-monospace,monospace;font-size:12px;resize:none;" placeholder="Write or edit code here..."></textarea>
+                  <div id="ed-msg" style="font-size:11px;color:#38bdf8;"></div>
+                </div>
+              </div>
+
+              <!-- Embedded Browser / noVNC / Localhost Preview -->
+              <div id="win-web" class="win">
+                <div class="win-hdr" data-drag="win-web">
+                  <span>Browser / noVNC</span>
+                  <div class="hdr-btns">
+                    <button class="win-btn" onclick="setWeb('http://127.0.0.1:6080/vnc.html')">noVNC</button>
+                    <button class="win-btn" onclick="setWeb('http://127.0.0.1:3000')">:3000</button>
+                    <button class="win-btn" onclick="toggleMax('win-web')">[]</button>
+                    <button class="win-close" onclick="closeWin('win-web')">X</button>
+                  </div>
+                </div>
+                <div class="win-body" style="gap:6px;">
+                  <div style="display:flex;gap:6px;">
+                    <input id="web-url" value="http://127.0.0.1:6080/vnc.html" style="flex:1;padding:6px;">
+                    <button class="btn" onclick="goWeb()">Go</button>
+                  </div>
+                  <iframe id="web-frame" style="flex:1;width:100%;border:1px solid #334155;border-radius:6px;background:#fff;"></iframe>
+                </div>
+              </div>
+
+              <!-- Android Apps -->
+              <div id="win-apps" class="win">
+                <div class="win-hdr" data-drag="win-apps">
+                  <span>Installed Apps</span>
+                  <div class="hdr-btns">
+                    <button class="win-btn" onclick="toggleMax('win-apps')">[]</button>
+                    <button class="win-close" onclick="closeWin('win-apps')">X</button>
+                  </div>
+                </div>
                 <div class="win-body">
-                  <pre id="sys-status" style="font-family:ui-monospace,monospace;white-space:pre-wrap;color:#94a3b8;margin-bottom:14px;"></pre>
-                  <button class="action-btn" onclick="if(window.OS)OS.openSettings()">Open Android Settings</button>
+                  <input id="app-search" placeholder="Search apps..." oninput="renderApps()" style="width:100%;margin-bottom:8px;">
+                  <div id="apps-list" style="overflow-y:auto;flex:1;"></div>
+                </div>
+              </div>
+
+              <!-- System Monitor -->
+              <div id="win-mon" class="win">
+                <div class="win-hdr" data-drag="win-mon">
+                  <span>System Monitor</span>
+                  <div class="hdr-btns"><button class="win-close" onclick="closeWin('win-mon')">X</button></div>
+                </div>
+                <div class="win-body" id="mon-body">
+                  <div>RAM Usage: <span id="mon-ram">--</span></div>
+                  <div class="bar-bg"><div id="bar-ram" class="bar-fill" style="width:0%"></div></div>
+                  <div>Storage Free: <span id="mon-disk">--</span></div>
+                  <div class="bar-bg"><div id="bar-disk" class="bar-fill" style="width:0%;background:#10b981;"></div></div>
+                  <div>Battery: <span id="mon-bat">--</span></div>
+                </div>
+              </div>
+
+              <!-- Quick Settings & Themes -->
+              <div id="win-qs" class="win" style="width:300px;height:auto;">
+                <div class="win-hdr" data-drag="win-qs">
+                  <span>Quick Settings</span>
+                  <div class="hdr-btns"><button class="win-close" onclick="closeWin('win-qs')">X</button></div>
+                </div>
+                <div class="win-body" style="gap:8px;">
+                  <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                    <button class="btn gray" onclick="OS&&OS.openAndroidSetting('wifi')">Wi-Fi</button>
+                    <button class="btn gray" onclick="OS&&OS.openAndroidSetting('bt')">Bluetooth</button>
+                    <button class="btn gray" onclick="OS&&OS.openAndroidSetting('display')">Display</button>
+                    <button class="btn gray" onclick="OS&&OS.openAndroidSetting('home')">Default Home</button>
+                    <button class="btn gray" onclick="OS&&OS.openAndroidSetting('')">Settings</button>
+                  </div>
+                  <div style="font-weight:600;margin-top:6px;">Wallpaper Theme</div>
+                  <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                    <button class="btn" onclick="setTheme('linear-gradient(135deg,#0f172a,#1e293b,#090d16)')">Slate</button>
+                    <button class="btn" style="background:#312e81;" onclick="setTheme('linear-gradient(135deg,#1e1b4b,#312e81,#0f172a)')">Indigo</button>
+                    <button class="btn" style="background:#064e3b;" onclick="setTheme('linear-gradient(135deg,#022c22,#064e3b,#0f172a)')">Emerald</button>
+                    <button class="btn" style="background:#000;" onclick="setTheme('#020617')">AMOLED</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- System Status -->
+              <div id="win-about" class="win">
+                <div class="win-hdr" data-drag="win-about">
+                  <span>System Status</span>
+                  <div class="hdr-btns"><button class="win-close" onclick="closeWin('win-about')">X</button></div>
+                </div>
+                <div class="win-body" style="gap:10px;">
+                  <pre id="sys-status" style="font-family:ui-monospace,monospace;white-space:pre-wrap;color:#94a3b8;"></pre>
+                  <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                    <button class="btn green" onclick="installApt()">Install Debian (apt)</button>
+                    <button class="btn" onclick="openAbout()">Refresh</button>
+                    <button class="btn gray" onclick="OS&&OS.openAndroidSetting('')">Android Settings</button>
+                  </div>
+                  <pre id="install-msg" style="font-family:ui-monospace,monospace;white-space:pre-wrap;color:#38bdf8;"></pre>
                 </div>
               </div>
             </div>
 
             <div id="dock">
               <button class="dock-btn" onclick="openApps()">Apps</button>
-              <button class="dock-btn" onclick="openWin('win-term')">Terminal</button>
+              <button class="dock-btn" onclick="openTerm()">Terminal</button>
+              <button class="dock-btn" onclick="openWin('win-linux')">Linux</button>
               <button class="dock-btn" onclick="openFiles()">Files</button>
+              <button class="dock-btn" onclick="openWin('win-edit')">Editor</button>
+              <button class="dock-btn" onclick="openWin('win-web')">Browser</button>
               <button class="dock-btn" onclick="openAbout()">System</button>
             </div>
 
           <script>
+            let zTop = 10;
             let allApps = [];
+            let curTab = 't1';
+            const tabLogs = { t1: '', t2: '', t3: '' };
+            const cmdHist = [];
+            let histIdx = 0;
+            let curDir = '';
+
+            // Restore saved theme
+            const savedTheme = localStorage.getItem('omnios_theme');
+            if (savedTheme) document.body.style.background = savedTheme;
+            function setTheme(bg) {
+              document.body.style.background = bg;
+              localStorage.setItem('omnios_theme', bg);
+            }
+
             if (window.OS) {
-              const name = OS.getAppName();
-              document.getElementById('os-title').textContent = name + ' Desktop';
-              document.getElementById('term-out').textContent = 'Welcome to ' + name + ' Shell.\nType any command (e.g., uname -a, ls -la, pwd)\n\n';
+              document.getElementById('os-title').textContent = OS.getAppName();
+              curDir = OS.getSandboxPath();
             }
 
-            function tick() {
-              const d = new Date();
-              document.getElementById('clk').textContent = d.toTimeString().slice(0,5);
-              if (window.OS) document.getElementById('bat').textContent = OS.getBattery() + '%';
-            }
-            tick(); setInterval(tick, 10000);
-
+            function bringFront(el) { el.style.zIndex = ++zTop; }
             function openWin(id) {
-              document.querySelectorAll('.win').forEach(w => w.classList.remove('open'));
-              document.getElementById(id).classList.add('open');
+              const w = document.getElementById(id);
+              w.classList.add('open');
+              bringFront(w);
             }
             function closeWin(id) { document.getElementById(id).classList.remove('open'); }
+            function toggleMax(id) { document.getElementById(id).classList.toggle('max'); }
 
-            function runTerm() {
-              const inp = document.getElementById('term-in');
+            // Drag support (mouse + touch)
+            document.querySelectorAll('.win-hdr').forEach(hdr => {
+              const win = document.getElementById(hdr.dataset.drag);
+              if (!win) return;
+              win.addEventListener('pointerdown', () => bringFront(win));
+              let dx = 0, dy = 0, dragging = false;
+              hdr.addEventListener('pointerdown', e => {
+                if (e.target.tagName === 'BUTTON' || win.classList.contains('max')) return;
+                dragging = true;
+                dx = e.clientX - win.offsetLeft;
+                dy = e.clientY - win.offsetTop;
+                hdr.setPointerCapture(e.pointerId);
+              });
+              hdr.addEventListener('pointermove', e => {
+                if (!dragging) return;
+                win.style.left = Math.max(0, e.clientX - dx) + 'px';
+                win.style.top = Math.max(0, e.clientY - dy) + 'px';
+              });
+              hdr.addEventListener('pointerup', () => dragging = false);
+            });
+
+            // Clock & Live Monitor
+            function tick() {
+              document.getElementById('clk').textContent = new Date().toTimeString().slice(0,5);
+              if (!window.OS) return;
+              try {
+                const m = JSON.parse(OS.getSysMetrics());
+                document.getElementById('bat').textContent = m.battery + '%';
+                document.getElementById('mon-bat').textContent = m.battery + '%';
+                if (m.memTotalMB > 0) {
+                  const pct = Math.round((m.memUsedMB / m.memTotalMB) * 100);
+                  document.getElementById('top-ram').textContent = pct + '%';
+                  document.getElementById('mon-ram').textContent = m.memUsedMB + ' / ' + m.memTotalMB + ' MB (' + pct + '%)';
+                  document.getElementById('bar-ram').style.width = pct + '%';
+                }
+                if (m.diskTotalMB > 0) {
+                  const usedPct = Math.round(((m.diskTotalMB - m.diskFreeMB) / m.diskTotalMB) * 100);
+                  document.getElementById('mon-disk').textContent = m.diskFreeMB + ' MB free / ' + m.diskTotalMB + ' MB';
+                  document.getElementById('bar-disk').style.width = usedPct + '%';
+                }
+              } catch(e) {}
+            }
+            tick(); setInterval(tick, 4000);
+
+            // Multi-Tab Terminal
+            setInterval(() => {
+              if (!window.OS) return;
+              ['t1','t2','t3'].forEach(id => {
+                const c = OS.readOutput(id);
+                if (c) {
+                  tabLogs[id] += c;
+                  if (tabLogs[id].length > 40000) tabLogs[id] = tabLogs[id].slice(-40000);
+                  if (id === curTab) {
+                    const out = document.getElementById('term-out');
+                    out.textContent = tabLogs[id];
+                    out.scrollTop = out.scrollHeight;
+                  }
+                }
+              });
+            }, 200);
+
+            function openTerm() {
+              openWin('win-term');
+              switchTab(curTab);
+            }
+            function switchTab(id) {
+              curTab = id;
+              ['t1','t2','t3'].forEach(t => document.getElementById('tbtn-' + t).classList.toggle('active', t === id));
+              if (window.OS) document.getElementById('term-title').textContent = 'Terminal — ' + OS.startShell(id);
               const out = document.getElementById('term-out');
-              const cmd = inp.value.trim();
-              if (!cmd) return;
-              inp.value = '';
-              out.textContent += '$ ' + cmd + '\n';
-              if (window.OS) out.textContent += OS.runCmd(cmd) + '\n';
+              out.textContent = tabLogs[id] || ('[Session ' + id.toUpperCase() + ' ready]\n');
               out.scrollTop = out.scrollHeight;
             }
+            function restartTerm() {
+              if (!window.OS) return;
+              tabLogs[curTab] = '[Restarted: ' + OS.restartShell(curTab) + ']\n';
+              document.getElementById('term-out').textContent = tabLogs[curTab];
+            }
+            function clearTerm() {
+              tabLogs[curTab] = '';
+              document.getElementById('term-out').textContent = '';
+            }
+            function sendRaw(s) { if (window.OS) OS.sendInput(curTab, s, false); }
+            function insKey(k) { const i = document.getElementById('term-in'); i.value += k; i.focus(); }
+            function histNav(dir) {
+              if (!cmdHist.length) return;
+              histIdx = Math.max(0, Math.min(cmdHist.length - 1, histIdx + dir));
+              document.getElementById('term-in').value = cmdHist[histIdx] || '';
+            }
+            function sendTerm() {
+              const inp = document.getElementById('term-in');
+              const cmd = inp.value;
+              inp.value = '';
+              if (cmd.trim()) { cmdHist.push(cmd); histIdx = cmdHist.length; }
+              tabLogs[curTab] += '$ ' + cmd + '\n';
+              document.getElementById('term-out').textContent = tabLogs[curTab];
+              if (window.OS) OS.sendInput(curTab, cmd, true);
+            }
 
+            // Git & Packages
+            function doClone() {
+              const url = document.getElementById('git-url').value.trim();
+              if (!url || !window.OS) return;
+              openTerm();
+              OS.cloneRepo(curTab, url);
+            }
+            function doPkg(pkg) {
+              if (!window.OS) return;
+              openTerm();
+              OS.installLinuxApp(curTab, pkg);
+            }
+
+            // File Manager & Editor
+            function openFiles() { openWin('win-files'); navDir(curDir); }
+            function navDir(path) {
+              curDir = path || (window.OS ? OS.getSandboxPath() : '');
+              document.getElementById('fm-path').value = curDir;
+              const box = document.getElementById('files-list');
+              box.innerHTML = '';
+              if (!window.OS) return;
+              const files = JSON.parse(OS.listDir(curDir));
+              if (!files.length) { box.textContent = 'Empty folder.'; return; }
+              files.sort((a,b) => (b.dir - a.dir) || a.name.localeCompare(b.name)).forEach(f => {
+                const r = document.createElement('div');
+                r.className = 'row';
+                const name = document.createElement('span');
+                name.textContent = (f.dir ? '[DIR] ' : '') + f.name + (f.dir ? '' : ' (' + f.size + ' B)');
+                name.style.flex = '1';
+                name.onclick = () => {
+                  if (f.dir) navDir(f.path);
+                  else {
+                    document.getElementById('ed-path').value = f.path;
+                    document.getElementById('ed-body').value = OS.readFile(f.path);
+                    document.getElementById('ed-msg').textContent = 'Opened ' + f.name;
+                    openWin('win-edit');
+                  }
+                };
+                const del = document.createElement('button');
+                del.className = 'btn red';
+                del.textContent = 'Del';
+                del.onclick = () => { OS.deletePath(f.path); navDir(curDir); };
+                r.appendChild(name);
+                r.appendChild(del);
+                box.appendChild(r);
+              });
+            }
+            function upDir() {
+              const i = curDir.lastIndexOf('/');
+              navDir(i > 0 ? curDir.slice(0, i) : '/');
+            }
+            function newFile() {
+              const n = prompt('New file name:');
+              if (!n || !window.OS) return;
+              const p = curDir.replace(/\/$/, '') + '/' + n;
+              OS.writeFile(p, '');
+              navDir(curDir);
+            }
+            function newFolder() {
+              const n = prompt('New folder name:');
+              if (!n || !window.OS) return;
+              OS.makeDir(curDir.replace(/\/$/, '') + '/' + n);
+              navDir(curDir);
+            }
+            function saveEditor() {
+              const p = document.getElementById('ed-path').value.trim();
+              if (!p || !window.OS) return;
+              const ok = OS.writeFile(p, document.getElementById('ed-body').value);
+              document.getElementById('ed-msg').textContent = ok ? 'Saved!' : 'Save failed.';
+            }
+
+            // Browser / noVNC
+            function goWeb() {
+              let u = document.getElementById('web-url').value.trim();
+              if (u && !u.startsWith('http://') && !u.startsWith('https://')) u = 'http://' + u;
+              document.getElementById('web-frame').src = u;
+            }
+            function setWeb(u) {
+              document.getElementById('web-url').value = u;
+              document.getElementById('web-frame').src = u;
+            }
+
+            // Android Apps
             function openApps() {
               openWin('win-apps');
-              if (window.OS && allApps.length === 0) {
+              if (window.OS && !allApps.length) {
                 try { allApps = JSON.parse(OS.getApps()); } catch(e) {}
               }
               renderApps();
@@ -434,13 +1148,12 @@ jobs:
               list.innerHTML = '';
               allApps.filter(a => a.name.toLowerCase().includes(q)).forEach(a => {
                 const row = document.createElement('div');
-                row.className = 'app-row';
+                row.className = 'row';
                 const label = document.createElement('span');
                 label.textContent = a.name;
                 const badge = document.createElement('span');
                 badge.textContent = 'Open';
                 badge.style.color = '#64748b';
-                badge.style.fontSize = '11px';
                 row.appendChild(label);
                 row.appendChild(badge);
                 row.onclick = () => { if (window.OS) OS.launchApp(a.pkg); };
@@ -448,21 +1161,12 @@ jobs:
               });
             }
 
-            function openFiles() {
-              openWin('win-files');
-              const box = document.getElementById('files-list');
-              box.innerHTML = '';
-              if (!window.OS) return;
-              const files = JSON.parse(OS.listFiles(''));
-              if (!files.length) { box.textContent = 'Sandbox is empty.'; return; }
-              files.forEach(f => {
-                const r = document.createElement('div');
-                r.className = 'app-row';
-                r.textContent = (f.dir ? '[DIR] ' : '[FILE] ') + f.name + ' (' + f.size + ' B)';
-                box.appendChild(r);
-              });
+            function installApt() {
+              if (window.OS) {
+                document.getElementById('install-msg').textContent = OS.installDebian();
+                setTimeout(openAbout, 1500);
+              }
             }
-
             function openAbout() {
               openWin('win-about');
               if (window.OS) document.getElementById('sys-status').textContent = OS.getStatus();
@@ -482,7 +1186,7 @@ jobs:
             --manifest apk_work/AndroidManifest.xml \
             -A apk_work/assets
 
-          # 6. Inject classes.dex & optional native proot binary
+          # 6. Inject classes.dex & native proot binary
           (cd apk_work/dex && zip -u ../unsigned.apk classes.dex)
           if [ -f apk_work/lib/arm64-v8a/libproot.so ]; then
             (cd apk_work && zip -u unsigned.apk lib/arm64-v8a/libproot.so)
@@ -512,7 +1216,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: "${{ env.APP_NAME }} v${{ env.APP_VERSION }} — Desktop OS Launcher"
-          body: "Installable Android Home Launcher & Linux-ready Desktop OS Shell (no root, no flashing, no Gradle)."
+          name: "${{ env.APP_NAME }} v${{ env.APP_VERSION }} — Full Desktop OS"
+          body: "Draggable/resizable windows, 3-tab streaming PRoot/Debian shell with quick-key bar, full File Manager + Code Editor, Browser/noVNC preview, live RAM/Storage monitor, Quick Settings, wallpaper themes, and multi-mirror fallbacks for PRoot, Debian rootfs, and DNS."
           files: "${{ env.APP_SLUG }}-android.apk"
           make_latest: true
