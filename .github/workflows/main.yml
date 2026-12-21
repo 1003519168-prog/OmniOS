@@ -375,8 +375,8 @@ jobs:
                           try (BufferedReader br = new BufferedReader(new FileReader("/proc/meminfo"))) {
                               String line;
                               while ((line = br.readLine()) != null) {
-                                  if (line.startsWith("MemTotal:")) totalMem = Long.parseLong(line.replaceAll("\\D+", ""));
-                                  else if (line.startsWith("MemAvailable:")) availMem = Long.parseLong(line.replaceAll("\\D+", ""));
+                                  if (line.startsWith("MemTotal:")) totalMem = Long.parseLong(line.replaceAll("[^0-9]+", ""));
+                                  else if (line.startsWith("MemAvailable:")) availMem = Long.parseLong(line.replaceAll("[^0-9]+", ""));
                               }
                           }
                           StatFs sf = new StatFs(getFilesDir().getAbsolutePath());
